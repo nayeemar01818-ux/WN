@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>আড্ডা চ্যাট</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+[hidden]{display:none!important}
+body{font-family:system-ui,"Noto Sans Bengali",sans-serif;background:#eef2f1;color:#17211f;height:100dvh;display:flex;flex-direction:column;max-width:600px;margin:auto}
+header{background:#0f766e;color:#fff;padding:10px 14px;display:flex;align-items:center;gap:8px}
+header div{flex:1}header small{display:block;opacity:.85}
+button{border:0;border-radius:10px;background:#0f766e;color:#fff;font:inherit;padding:10px 14px}
+button:disabled{opacity:.45}
+header button{background:#ffffff2b}
+input[type=text]{font:inherit;font-size:16px;padding:10px;border:1px solid #c5d1ce;border-radius:10px;width:100%;min-width:0}
+#setup{padding:20px;display:flex;flex-direction:column;gap:12px;overflow:auto}
+#chat{flex:1;display:flex;flex-direction:column;min-height:0}
+#callbar{background:#ccfbf1;padding:8px 14px;display:flex;gap:8px;align-items:center}
+#callbar span{flex:1}
+.red{background:#b91c1c!important}
+#log{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:8px}
+.msg{max-width:80%;background:#fff;padding:8px 11px;border-radius:14px;align-self:flex-start;white-space:pre-wrap;overflow-wrap:anywhere}
+.msg.me{align-self:flex-end;background:#d1fae5}
+.msg img{display:block;max-width:100%;max-height:260px;border-radius:9px}
+.msg button,.msg a{font-size:13px;padding:4px 8px;margin-top:5px;display:inline-block}
+.sys{align-self:center;font-size:13px;color:#53635f;text-align:center}
+#bar{display:flex;gap:4px;padding:8px 8px calc(8px + env(safe-area-inset-bottom));background:#fff}
+#bar button{padding:8px 10px}
+.icon{background:#e3ecea;color:#17211f}
+#panel{background:#fff;max-height:220px;overflow:auto;padding:8px;display:flex;flex-wrap:wrap;gap:6px}
+#panel button{background:none;font-size:26px;padding:4px;color:#17211f}
+#panel .gif{position:relative}
+#panel .gif img{width:84px;height:84px;object-fit:cover;border-radius:8px}
+#panel .add,#panel .del{font-size:14px;background:#e3ecea}
+#panel .del{position:absolute;top:0;right:0;padding:2px 7px}
+</style>
+</head>
+<body>
+<header>
+  <div><b>আড্ডা চ্যাট</b><small id="status">সংযোগ হচ্ছে…</small></div>
+  <button id="callBtn" disabled>📞 কল</button>
+</header>
+
+<section id="setup">
+  <label>আপনার নাম<input type="text" id="name" maxlength="30" placeholder="নাম লিখুন"></label>
+  <button id="share" disabled>🔗 ইনভাইট লিংক পাঠান</button>
+  <p id="linkText" style="font-size:13px;overflow-wrap:anywhere"></p>
+  <button id="join" hidden disabled>✅ বন্ধুর সাথে যুক্ত হোন</button>
+  <p class="sys">বন্ধু লিংকটি খুলে "যুক্ত হোন" চাপলে চ্যাট শুরু হবে। দুজনকেই পেজটি খোলা রাখতে হবে।</p>
+</section>
+
+<section id="chat" hidden>
+  <div id="callbar" hidden><span id="callText"></span><button id="mute">🎙️ মিউট</button><button id="hang" class="red">কাটুন</button></div>
+  <div id="log"></div>
+  <div id="panel" hidden></div>
+  <div id="bar">
+    <button class="icon" id="emojiBtn" aria-label="ইমোজি">😊</button>
+    <button class="icon" id="gifBtn" aria-label="GIF">GIF</button>
+    <button class="icon" id="photoBtn" aria-label="ছবি">📷</button>
+    <input type="text" id="text" maxlength="4000" placeholder="মেসেজ…">
+    <button id="send" aria-label="পাঠান">➤</button>
+  </div>
+</section>
+<input type="file" id="photo" accept="image/png,image/jpeg,image/webp" hidden>
+<input type="file" id="gifFile" accept="image/gif" multiple hidden>
+<audio id="remote" autoplay playsinline></audio>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const MAX = 8 * 1024 * 1024;
+const friendId = new URLSearchParams(location.hash.slice(1)).get('join');
+let peer, conn, call, stream, friend = 'বন্ধু';
+
+const store = {
+  get(k){ try{ return localStorage.getItem(k) }catch{ return null } },
+  set(k,v){ try{ localStorage.setItem(k,v) }catch{} }
+};
+$('name').value = store.get('name') || '';
+$('name').oninput = () => store.set('name', $('name').value);
+const myName = () => $('name').value.trim() || 'বন্ধু';
+const status = t => $('status').textContent = t;
+
+function bubble(cls, text){
+  const d = document.createElement('div');
+  d.className = cls;
+  if (text) d.textContent = text;
+  $('log').append(d);
+  $('log').scrollTop = $('log').scrollHeight;
+  return d;
+}
+const sys = t => bubble('sys', t);
+
+function start(){
+  if (typeof Peer === 'undefined') return status('ইন্টারনেট চেক করে পেজটি রিলোড করুন');
+  let id = store.get('pid');
+  if (!id){ id = 'adda-' + [...crypto.getRandomValues(new Uint8Array(12))].map(b=>b.toString(16).padStart(2,'0')).join(''); store.set('pid', id); }
+  peer = new Peer(id);
+  peer.on('open', () => {
+    status(conn && conn.open ? friend + ' যুক্ত আছেন' : 'প্রস্তুত');
+    $('share').disabled = false;
+    $('join').disabled = false;
+    $('join').hidden = !friendId || friendId === id;
+  });
+  peer.on('connection', c => {
+    c.on('open', () => {
+      const who = String(c.metadata?.name || 'অজানা').slice(0,30);
+      if ((conn && conn.open) || !confirm(who + ' যুক্ত হতে চান। অনুমতি দেবেন?')) return c.close();
+      friend = who;
+      setup(c);
+      c.send({t:'hello', name: myName()});
+      ready();
+    });
+  });
+  peer.on('call', incoming);
+  peer.on('disconnected', () => { status('পুনঃসংযোগ হচ্ছে…'); setTimeout(() => !peer.destroyed && peer.reconnect(), 2000); });
+  peer.on('error', e => {
+    if (e.type === 'peer-unavailable'){ status('বন্ধু অনলাইনে নেই'); $('join').disabled = false; }
+    else if (e.type === 'unavailable-id') status('পেজটি অন্য ট্যাবে খোলা আছে');
+    else status('সংযোগে সমস্যা: ' + e.type);
+  });
+}
+
+function setup(c){
+  conn = c;
+  c.on('data', receive);
+  c.on('close', () => {
+    if (conn !== c) return;
+    conn = null; endCall();
+    status('সংযোগ বিচ্ছিন্ন');
+    sys('বন্ধু চলে গেছেন।');
+    $('callBtn').disabled = true;
+    $('setup').hidden = false;
+    $('join').disabled = false;
+  });
+}
+function ready(){
+  $('setup').hidden = true; $('chat').hidden = false;
+  $('callBtn').disabled = false;
+  status(friend + ' যুক্ত আছেন');
+  sys('সংযোগ হয়েছে 🎉');
+}
+
+$('join').onclick = () => {
+  $('join').disabled = true;
+  status('অনুমতির অপেক্ষায়…');
+  const c = peer.connect(friendId, {reliable:true, metadata:{name: myName()}});
+  setup(c);
+  let joined = false;
+  c.on('data', d => { if (!joined && d?.t === 'hello'){ joined = true; ready(); } });
+};
+
+$('share').onclick = async () => {
+  if (location.protocol !== 'https:') return alert('আগে পেজটি অনলাইনে (https) হোস্ট করুন।');
+  const url = location.origin + location.pathname + '#join=' + peer.id;
+  $('linkText').textContent = url;
+  try{
+    if (navigator.share) await navigator.share({title:'আড্ডা চ্যাট', url});
+    else { await navigator.clipboard.writeText(url); alert('লিংক কপি হয়েছে'); }
+  }catch{}
+};
+
+function send(data){
+  if (!conn || !conn.open){ sys('বন্ধু যুক্ত নেই, পাঠানো যায়নি।'); return false; }
+  conn.send(data); return true;
+}
+function sendText(){
+  const v = $('text').value.trim();
+  if (v && send({t:'text', v})){ bubble('msg me', v); $('text').value = ''; }
+}
+$('send').onclick = sendText;
+$('text').onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) sendText(); };
+
+function showImage(blob, mine){
+  const d = bubble(mine ? 'msg me' : 'msg');
+  const img = new Image();
+  img.src = URL.createObjectURL(blob);
+  img.onload = () => $('log').scrollTop = $('log').scrollHeight;
+  d.append(img);
+  if (mine) return;
+  if (blob.type === 'image/gif'){
+    const b = document.createElement('button');
+    b.textContent = '➕ GIF সংগ্রহে রাখুন';
+    b.onclick = async () => { await saveGif(blob); b.textContent = '✔ রাখা হয়েছে'; b.disabled = true; };
+    d.append(b);
+  } else {
+    const a = document.createElement('a');
+    a.href = img.src; a.download = 'photo.jpg'; a.textContent = '⬇ ডাউনলোড';
+    d.append(a);
+  }
+}
+async function sendImage(blob){
+  if (blob.size > MAX) return sys('ফাইলটি ৮ MB-র বেশি।');
+  const buf = await blob.arrayBuffer();
+  if (send({t:'img', mime: blob.type, buf})) showImage(blob, true);
+}
+
+function receive(d){
+  if (!d || typeof d !== 'object') return;
+  if (d.t === 'hello') friend = String(d.name).slice(0,30);
+  if (d.t === 'text') bubble('msg', String(d.v).slice(0,4000));
+  if (d.t === 'img' && ['image/jpeg','image/gif'].includes(d.mime) && d.buf?.byteLength <= MAX)
+    showImage(new Blob([d.buf], {type:d.mime}), false);
+}
+
+/* ছবি: পাঠানোর আগে ছোট করা হয় */
+$('photoBtn').onclick = () => $('photo').click();
+$('photo').onchange = async e => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  const img = new Image(), url = URL.createObjectURL(f);
+  img.src = url;
+  try{ await img.decode() }catch{ return sys('ছবিটি খোলা যায়নি।') }
+  const s = Math.min(1, 1600 / Math.max(img.width, img.height));
+  const c = document.createElement('canvas');
+  c.width = img.width * s; c.height = img.height * s;
+  const x = c.getContext('2d');
+  x.fillStyle = '#fff'; x.fillRect(0,0,c.width,c.height);
+  x.drawImage(img, 0, 0, c.width, c.height);
+  URL.revokeObjectURL(url);
+  c.toBlob(b => sendImage(b), 'image/jpeg', .82);
+};
+
+/* GIF সংগ্রহ (ফোনেই সেভ থাকে) */
+const dbp = new Promise((ok, no) => {
+  const r = indexedDB.open('adda', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('gifs', {autoIncrement:true});
+  r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+});
+dbp.catch(() => {});
+async function gifs(mode, fn){
+  const db = await dbp;
+  return new Promise((ok, no) => {
+    const tx = db.transaction('gifs', mode), out = fn(tx.objectStore('gifs'));
+    tx.oncomplete = () => ok(out); tx.onerror = () => no(tx.error);
+  });
+}
+const saveGif = blob => gifs('readwrite', s => s.add(blob));
+
+async function showGifs(){
+  const p = $('panel');
+  p.dataset.kind = 'gif'; p.hidden = false; p.innerHTML = '';
+  const add = document.createElement('button');
+  add.className = 'add'; add.textContent = '➕ নিজের GIF যোগ করুন';
+  add.onclick = () => $('gifFile').click();
+  p.append(add);
+  const list = [];
+  try{
+    await gifs('readonly', s => { s.openCursor().onsuccess = e => { const c = e.target.result; if (c){ list.push([c.key, c.value]); c.continue(); } }; });
+  }catch{ return sys('এই ব্রাউজারে GIF সেভ করা যাচ্ছে না।') }
+  for (const [key, blob] of list){
+    const w = document.createElement('div'); w.className = 'gif';
+    const b = document.createElement('button'), img = new Image();
+    img.src = URL.createObjectURL(blob); b.append(img);
+    b.onclick = () => { p.hidden = true; sendImage(blob); };
+    const x = document.createElement('button'); x.className = 'del'; x.textContent = '✕';
+    x.onclick = async () => { if (confirm('GIF টি মুছবেন?')){ await gifs('readwrite', s => s.delete(key)); showGifs(); } };
+    w.append(b, x); p.append(w);
+  }
+}
+$('gifFile').onchange = async e => {
+  for (const f of e.target.files){
+    if (f.type !== 'image/gif' || f.size > MAX){ sys(f.name + ': ৮ MB-র কম GIF দিন।'); continue; }
+    try{ await saveGif(f) }catch{ sys('GIF সেভ হয়নি।') }
+  }
+  e.target.value = ''; showGifs();
+};
+
+const EMOJI = '😀 😂 🤣 😊 😍 🥰 😘 😎 🤩 😉 😋 🤔 😴 😢 😭 😡 🥺 😱 🤗 🙄 😇 🤭 👍 👎 👌 🙏 👏 🤝 💪 ✌️ 👋 ❤️ 💔 💕 💯 🔥 ✨ 🎉 🎂 🎁 🌹 🌙 ☀️ 🌧️ ☕ 🍚 🍛 🐟 ⚽ 🏏 🇧🇩'.split(' ');
+function toggle(kind, render){
+  const p = $('panel');
+  if (!p.hidden && p.dataset.kind === kind) return p.hidden = true;
+  render();
+}
+$('emojiBtn').onclick = () => toggle('emoji', () => {
+  const p = $('panel');
+  p.dataset.kind = 'emoji'; p.hidden = false; p.innerHTML = '';
+  for (const e of EMOJI){
+    const b = document.createElement('button'); b.textContent = e;
+    b.onclick = () => $('text').value += e;
+    p.append(b);
+  }
+});
+$('gifBtn').onclick = () => toggle('gif', showGifs);
+
+/* অডিও কল */
+const mic = () => navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true}});
+function bind(c){
+  call = c;
+  $('callbar').hidden = false; $('callBtn').disabled = true;
+  c.on('stream', s => { $('callText').textContent = '🔊 কথা চলছে'; $('remote').srcObject = s; $('remote').play().catch(() => sys('শব্দ শুনতে স্ক্রিনে একবার চাপ দিন।')); });
+  c.on('close', () => { if (call === c) endCall(); });
+  c.on('error', () => { if (call === c) endCall(); });
+}
+function endCall(){
+  const c = call; call = null;
+  if (c){ c.close(); send({t:'bye'}); }
+  stream?.getTracks().forEach(t => t.stop()); stream = null;
+  $('remote').srcObject = null;
+  $('callbar').hidden = true;
+  $('mute').textContent = '🎙️ মিউট';
+  $('callBtn').disabled = !(conn && conn.open);
+}
+$('callBtn').onclick = async () => {
+  $('callBtn').disabled = true;
+  try{ stream = await mic() }catch{ $('callBtn').disabled = false; return sys('মাইক্রোফোনের অনুমতি দিন।') }
+  if (!conn) return endCall();
+  $('callText').textContent = '📞 কল যাচ্ছে…';
+  bind(peer.call(conn.peer, stream));
+};
+async function incoming(c){
+  if (!conn || c.peer !== conn.peer || call) return c.close();
+  if (!confirm('📞 ' + friend + ' কল করছেন। ধরবেন?')){ send({t:'bye'}); return c.close(); }
+  try{ stream = await mic() }catch{ send({t:'bye'}); c.close(); return sys('মাইক্রোফোনের অনুমতি দিন।') }
+  $('callText').textContent = 'সংযোগ হচ্ছে…';
+  bind(c);
+  c.answer(stream);
+}
+/* অন্য পাশ কল কাটলে */
+const baseReceive = receive;
+receive = d => { if (d?.t === 'bye'){ const c = call; call = null; c?.close(); endCall(); sys('কল শেষ হয়েছে।'); } else baseReceive(d); };
+$('hang').onclick = endCall;
+$('mute').onclick = () => {
+  const t = stream?.getAudioTracks()[0]; if (!t) return;
+  t.enabled = !t.enabled;
+  $('mute').textContent = t.enabled ? '🎙️ মিউট' : '🔇 চালু করুন';
+};
+document.body.addEventListener('click', () => $('remote').srcObject && $('remote').play().catch(()=>{}));
+
+start();
+</script>
+</body>
+</html>
